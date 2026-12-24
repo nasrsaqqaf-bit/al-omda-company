@@ -1,0 +1,101 @@
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getAppCheck } from "firebase-admin/app-check";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { createHash } from "node:crypto";
+
+const reply = (status, data) => Response.json(data, {
+  status, headers: { "Cache-Control": "no-store" }
+});
+const fail = (status, error) => reply(status, {success:false, error});
+
+async function allow(db, ip, action) {
+  if (!ip) return false;
+  const id = createHash("sha256").update("order:" + action + ":" + ip).digest("hex");
+  const ref = db.collection("_zadLimits").doc(id);
+  return db.runTransaction(async tx => {
+    const old = (await tx.get(ref)).data();
+    const now = Date.now();
+    const recent = (old?.times || []).filter(t => t > now - 600000);
+    if (recent.length >= (action === "send" ? 6 : 30)) return false;
+    tx.set(ref, {times:[...recent,now], expiresAt:new Date(now + 86400000)});
+    return true;
+  });
+}
+
+export default async function handler(req, ctx) {
+  if (req.method !== "POST") return fail(405,"METHOD");
+  if (!req.headers.get("content-type")?.startsWith("application/json"))
+    return fail(415,"JSON");
+  const {ZAD_ADMIN_JSON, ZAD_APP_IDS} = process.env;
+  if (!ZAD_ADMIN_JSON || !ZAD_APP_IDS) return fail(503,"CONFIG");
+  try {
+    const app = getApps()[0] ?? initializeApp({credential:cert(JSON.parse(ZAD_ADMIN_JSON))});
+    const token = req.headers.get("x-firebase-appcheck");
+    if (!token) return fail(403,"APP");
+    const proof = await getAppCheck(app).verifyToken(token).catch(() => null);
+    if (!proof || !ZAD_APP_IDS.split(",").map(x => x.trim()).includes(proof.appId))
+      return fail(403,"APP");
+    const bearer = req.headers.get("authorization") || "";
+    if (!bearer.startsWith("Bearer ")) return fail(401,"AUTH");
+    const user = await getAuth(app).verifyIdToken(bearer.slice(7),true).catch(()=>null);
+    if (!user || user.admin || !(user.zadPhone === true && user.zadRole === "customer" ||
+        user.email_verified === true && !user.zadPhone)) return fail(403,"ACCOUNT");
+    const uid=user.uid, db=getFirestore(app);
+    if (!await allow(db,ctx.ip,"order")) return fail(429,"LIMIT");
+    const raw=await req.text();
+    if(raw.length>64000) return fail(400,"INPUT");
+    let body;
+    try {body=JSON.parse(raw)} catch {return fail(400,"INPUT")}
+    const {addressId,address,items,requestId}=body??{};
+    const validId=x=>typeof x==="string" && x.length>0 && x.length<=300 && !x.includes("/") && ![".",".."].includes(x);
+    if(!validId(addressId)||typeof address!=="string"||!address.trim()||address.length>1000||
+       typeof requestId!=="string"||!/^[0-9a-f]{32}$/.test(requestId)||
+       !Array.isArray(items)||!items.length||items.length>100||
+       items.some(i=>!validId(i?.productId)||!Number.isInteger(i.quantity)||i.quantity<1||i.quantity>10000)||
+       new Set(items.map(i=>i.productId)).size!==items.length) return fail(400,"INPUT");
+    const hash=x=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
+    const orderId=hash([uid,requestId]).slice(0,32);
+    const order=db.collection("orders").doc(orderId);
+    const fingerprint=hash([addressId,address,items]);
+    const reject=code=>{throw Object.assign(new Error(),{reason:code})};
+    await db.runTransaction(async tx=>{
+      const existing=(await tx.get(order)).data();
+      if(existing){
+        if(existing.customerId!==uid||existing.fingerprint!==fingerprint) reject("CHANGED");
+        return;
+      }
+      const profile=(await tx.get(db.collection("users").doc(uid))).data();
+      if(profile?.status!=="active"||profile.role!=="customer") reject("ACCOUNT");
+      if(user.zadPhone && (!profile.phoneVerified || user.phone_number!=="+"+profile.phone)) reject("ACCOUNT");
+      const place=(await tx.get(db.collection("addresses").doc(uid).collection("items").doc(addressId))).data();
+      if(place?.address!==address) reject("ADDRESS");
+      const cart=await tx.get(db.collection("carts").doc(uid).collection("items").limit(101));
+      const quantities=new Map(cart.docs.map(d=>[d.id,d.data().quantity]));
+      if(cart.size!==items.length||items.some(i=>quantities.get(i.productId)!==i.quantity)) reject("CHANGED");
+      const docs=await tx.getAll(...items.map(i=>db.collection("products").doc(i.productId)));
+      const catalog=new Map(docs.map(d=>[d.id,d.data()]));
+      let total=0,beforeDiscount=0;
+      const lines=items.map(i=>{
+        const {productId,quantity}=i,p=catalog.get(productId);
+        if(p?.active!==true||typeof p.name!=="string"||typeof p.category!=="string"||
+          !Number.isInteger(p.price)||p.price<1||p.price>1e9) reject("CHANGED");
+        const price=p.price,oldPrice=Number.isInteger(p.oldPrice)&&p.oldPrice>=price?p.oldPrice:price;
+        if(oldPrice>1e9||price!==i.expectedPrice||oldPrice!==i.expectedOldPrice) reject("CHANGED");
+        const lineTotal=quantity*price,lineBeforeDiscount=quantity*oldPrice;
+        total+=lineTotal;beforeDiscount+=lineBeforeDiscount;
+        return {productId,quantity,price,oldPrice,lineTotal,lineBeforeDiscount,lineSavings:lineBeforeDiscount-lineTotal,
+          name:p.name,category:p.category,image:typeof p.image==="string"&&p.image.length<32?p.image:"📦"};
+      });
+      tx.create(order,{customerId:uid,customerName:profile.name??"",phone:profile.phone??"",
+        addressId,address,fingerprint,items:lines,total,beforeDiscount,savings:beforeDiscount-total,
+        currency:"YER",deliveryFee:0,paymentMethod:"cash_on_delivery",status:"pending",
+        testOnly:false,createdAt:FieldValue.serverTimestamp()});
+      for(const d of cart.docs) tx.delete(d.ref);
+    });
+    return reply(200,{success:true,orderId});
+  } catch(e) {
+    if(["ADDRESS","CHANGED","ACCOUNT"].includes(e.reason))return fail(409,e.reason);
+    return fail(503,"SERVICE");
+  }
+}
