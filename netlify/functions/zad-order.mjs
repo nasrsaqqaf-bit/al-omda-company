@@ -24,26 +24,49 @@ async function allow(db, ip, action) {
 }
 
 export default async function handler(req, ctx) {
+  if(req.method==="GET" && new URL(req.url).searchParams.get("view")==="support"){
+    const info={};
+    for(const key of ["phone","wa","start","end","fb","ig","yt"]){
+      const v=(process.env["ZAD_"+key.toUpperCase()]||"").trim();
+      if(["phone","wa"].includes(key)){
+        if(/^\+?[1-9]\d{6,14}$/.test(v))info[key]=v.replace("+","");
+      }else if(["start","end"].includes(key)){
+        if(/^([01]\d|2[0-3]):[0-5]\d$/.test(v))info[key]=v;
+      }else{
+        try{
+          const u=new URL(v),host={fb:"facebook.com",ig:"instagram.com",yt:"youtube.com"}[key];
+          if(u.protocol==="https:" && !u.username && !u.password && !u.port &&
+            [host,"www."+host].includes(u.hostname) && u.pathname.length>1)info[key]=u.href;
+        }catch{}
+      }
+    }
+    return reply(200,info);
+  }
   if (req.method !== "POST") return fail(405,"METHOD");
   if (!req.headers.get("content-type")?.startsWith("application/json"))
     return fail(415,"JSON");
   const {ZAD_ADMIN_JSON, ZAD_APP_IDS} = process.env;
   if (!ZAD_ADMIN_JSON || !ZAD_APP_IDS) return fail(503,"CONFIG");
+  let stage="INIT", pending;
   try {
     const app = getApps()[0] ?? initializeApp({credential:cert(JSON.parse(ZAD_ADMIN_JSON))});
-    const token = req.headers.get("x-firebase-appcheck");
+    stage="APP";
+      const token = req.headers.get("x-firebase-appcheck");
     if (!token) return fail(403,"APP");
     const proof = await getAppCheck(app).verifyToken(token).catch(() => null);
     if (!proof || !ZAD_APP_IDS.split(",").map(x => x.trim()).includes(proof.appId))
       return fail(403,"APP");
-    const bearer = req.headers.get("authorization") || "";
+    stage="AUTH";
+      const bearer = req.headers.get("authorization") || "";
     if (!bearer.startsWith("Bearer ")) return fail(401,"AUTH");
     const user = await getAuth(app).verifyIdToken(bearer.slice(7),true).catch(()=>null);
     if (!user || user.admin || !(user.zadPhone === true && user.zadRole === "customer" ||
         user.email_verified === true && !user.zadPhone)) return fail(403,"ACCOUNT");
     const uid=user.uid, db=getFirestore(app);
-    if (!await allow(db,ctx.ip,"order")) return fail(429,"LIMIT");
-    const raw=await req.text();
+    stage="LIMIT";
+      if (!await allow(db,ctx.ip,"order")) return fail(429,"LIMIT");
+    stage="BODY";
+      const raw=await req.text();
     if(raw.length>64000) return fail(400,"INPUT");
     let body;
     try {body=JSON.parse(raw)} catch {return fail(400,"INPUT")}
@@ -59,20 +82,31 @@ export default async function handler(req, ctx) {
     const order=db.collection("orders").doc(orderId);
     const fingerprint=hash([addressId,address,items]);
     const reject=code=>{throw Object.assign(new Error(),{reason:code})};
+    if(body.checkOnly===true){
+      const saved=(await order.get()).data();
+      if(saved?.customerId===uid && saved.fingerprint===fingerprint)return reply(200,{success:true,orderId});
+      return fail(409,"UNKNOWN");
+    }
+    pending={order,orderId,uid,fingerprint};
     await db.runTransaction(async tx=>{
+      stage="LOOKUP";
       const existing=(await tx.get(order)).data();
       if(existing){
         if(existing.customerId!==uid||existing.fingerprint!==fingerprint) reject("CHANGED");
         return;
       }
+      stage="PROFILE";
       const profile=(await tx.get(db.collection("users").doc(uid))).data();
       if(profile?.status!=="active"||profile.role!=="customer") reject("ACCOUNT");
       if(user.zadPhone && (!profile.phoneVerified || user.phone_number!=="+"+profile.phone)) reject("ACCOUNT");
+      stage="ADDRESS";
       const place=(await tx.get(db.collection("addresses").doc(uid).collection("items").doc(addressId))).data();
       if(place?.address!==address) reject("ADDRESS");
+      stage="CART";
       const cart=await tx.get(db.collection("carts").doc(uid).collection("items").limit(101));
       const quantities=new Map(cart.docs.map(d=>[d.id,d.data().quantity]));
       if(cart.size!==items.length||items.some(i=>quantities.get(i.productId)!==i.quantity)) reject("CHANGED");
+      stage="CATALOG";
       const docs=await tx.getAll(...items.map(i=>db.collection("products").doc(i.productId)));
       const catalog=new Map(docs.map(d=>[d.id,d.data()]));
       let total=0,beforeDiscount=0;
@@ -87,6 +121,7 @@ export default async function handler(req, ctx) {
         return {productId,quantity,price,oldPrice,lineTotal,lineBeforeDiscount,lineSavings:lineBeforeDiscount-lineTotal,
           name:p.name,category:p.category,image:typeof p.image==="string"&&p.image.length<32?p.image:"📦"};
       });
+      stage="COMMIT";
       tx.create(order,{customerId:uid,customerName:profile.name??"",phone:profile.phone??"",
         addressId,address,fingerprint,items:lines,total,beforeDiscount,savings:beforeDiscount-total,
         currency:"YER",deliveryFee:0,paymentMethod:"cash_on_delivery",status:"pending",
@@ -95,7 +130,16 @@ export default async function handler(req, ctx) {
     });
     return reply(200,{success:true,orderId});
   } catch(e) {
-    if(["ADDRESS","CHANGED","ACCOUNT"].includes(e.reason))return fail(409,e.reason);
-    return fail(503,"SERVICE");
+    if(["ADDRESS","CHANGED","ACCOUNT"].includes(e?.reason))return fail(409,e.reason);
+    if (pending && stage==="COMMIT") {
+      try {
+        const saved=(await pending.order.get()).data();
+        if (saved && saved.customerId===pending.uid && saved.fingerprint===pending.fingerprint)
+          return reply(200,{success:true,orderId:pending.orderId});
+      } catch {}
+    }
+    const code=Number.isInteger(e?.code) ? e.code : 0;
+    console.error("ZAD_ORDER",stage,code);
+    return reply(503,{success:false,error:"SERVICE",stage:stage+"_"+code});
   }
 }
