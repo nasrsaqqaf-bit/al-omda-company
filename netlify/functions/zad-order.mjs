@@ -24,6 +24,19 @@ async function allow(db, ip, action) {
 }
 
 export default async function handler(req, ctx) {
+  try {
+  const account = JSON.parse(process.env.ZAD_ADMIN_JSON);
+
+  console.log(
+    "ZAD_ACCOUNT_CHECK",
+    account.client_email ===
+    "zad-registration@souq-aljomla-9a4fb.iam.gserviceaccount.com"
+      ? "MATCH"
+      : "DIFFERENT"
+  );
+} catch {
+  console.log("ZAD_ACCOUNT_CHECK", "CONFIG_ERROR");
+}
   if(req.method==="GET" && new URL(req.url).searchParams.get("view")==="support"){
     const info={};
     for(const key of ["phone","wa","start","end","fb","ig","yt"]){
