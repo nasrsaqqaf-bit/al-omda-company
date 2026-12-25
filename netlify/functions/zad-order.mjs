@@ -24,19 +24,6 @@ async function allow(db, ip, action) {
 }
 
 export default async function handler(req, ctx) {
-  try {
-  const account = JSON.parse(process.env.ZAD_ADMIN_JSON);
-
-  console.log(
-    "ZAD_ACCOUNT_CHECK",
-    account.client_email ===
-    "zad-registration@souq-aljomla-9a4fb.iam.gserviceaccount.com"
-      ? "MATCH"
-      : "DIFFERENT"
-  );
-} catch {
-  console.log("ZAD_ACCOUNT_CHECK", "CONFIG_ERROR");
-}
   if(req.method==="GET" && new URL(req.url).searchParams.get("view")==="support"){
     const info={};
     for(const key of ["phone","wa","start","end","fb","ig","yt"]){
@@ -76,8 +63,7 @@ export default async function handler(req, ctx) {
     if (!user || user.admin || !(user.zadPhone === true && user.zadRole === "customer" ||
         user.email_verified === true && !user.zadPhone)) return fail(403,"ACCOUNT");
     const uid=user.uid, db=getFirestore(app);
-    stage="LIMIT";
-      if (!await allow(db,ctx.ip,"order")) return fail(429,"LIMIT");
+
     stage="BODY";
       const raw=await req.text();
     if(raw.length>64000) return fail(400,"INPUT");
@@ -85,6 +71,38 @@ export default async function handler(req, ctx) {
     try {body=JSON.parse(raw)} catch {return fail(400,"INPUT")}
     const {addressId,address,items,requestId}=body??{};
     const validId=x=>typeof x==="string" && x.length>0 && x.length<=300 && !x.includes("/") && ![".",".."].includes(x);
+    const personal=body?.action==="saveDelivery";
+    stage="LIMIT";
+    if (!await allow(db,ctx.ip,personal?"delivery":"order")) return fail(429,"LIMIT");
+    if(personal){
+      const {deliveryPhone,newPoint}=body;
+      if(typeof deliveryPhone!=="string"||!/^7[0-9]{8}$/.test(deliveryPhone)||
+        typeof newPoint!=="boolean"||typeof address!=="string"||address.length>1000||
+        !(validId(addressId)&&address.trim() || addressId===""&&address===""))return fail(400,"INPUT");
+      if(newPoint){
+        const coords=/^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(address);
+        if(!coords||Math.abs(+coords[1])>90||Math.abs(+coords[2])>180||
+          !/^[A-Za-z0-9]{20}$/.test(addressId))return fail(400,"INPUT");
+      }
+      stage="DELIVERY";
+      const owner=db.collection("users").doc(uid);
+      const place=addressId?db.collection("addresses").doc(uid).collection("items").doc(addressId):null;
+      const reject=reason=>{throw Object.assign(new Error(),{reason})};
+      await db.runTransaction(async tx=>{
+        const profile=(await tx.get(owner)).data();
+        if(profile?.status!=="active"||profile.role!=="customer"||
+           (user.zadPhone&&(!profile.phoneVerified||user.phone_number!=="+"+profile.phone)))reject("ACCOUNT");
+        if(place){
+          const old=(await tx.get(place)).data();
+          if(!old&&newPoint){
+            tx.create(place,{label:"موقع على الخريطة",address,updatedAt:FieldValue.serverTimestamp()});
+          }else if(old?.address!==address)reject("ADDRESS");
+        }
+        tx.update(owner,{deliveryPhone,deliveryAddressId:addressId});
+      });
+      return reply(200,{saved:true});
+    }
+    if(body?.action!==undefined)return fail(400,"INPUT");
     if(!validId(addressId)||typeof address!=="string"||!address.trim()||address.length>1000||
        typeof requestId!=="string"||!/^[0-9a-f]{32}$/.test(requestId)||
        !Array.isArray(items)||!items.length||items.length>100||
@@ -136,6 +154,7 @@ export default async function handler(req, ctx) {
       });
       stage="COMMIT";
       tx.create(order,{customerId:uid,customerName:profile.name??"",phone:profile.phone??"",
+        deliveryPhone:profile.deliveryPhone??String(profile.phone??"").replace(/^\+?967/,""),
         addressId,address,fingerprint,items:lines,total,beforeDiscount,savings:beforeDiscount-total,
         currency:"YER",deliveryFee:0,paymentMethod:"cash_on_delivery",status:"pending",
         testOnly:false,createdAt:FieldValue.serverTimestamp()});
