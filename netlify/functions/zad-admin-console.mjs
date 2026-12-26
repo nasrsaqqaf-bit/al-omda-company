@@ -40,6 +40,66 @@ function period(days) {
   return [Timestamp.fromMillis(midnight - (days-1)*day), Timestamp.fromMillis(now)];
 }
 
+
+// سجل واتساب في D1: الاستعلام بين الخوادم فقط، بعد التحقق من المدير.
+const WA_REPORT_URL = 'https://zad-otp.nasrsaqqaf.workers.dev/wa-report';
+const waStatuses = ['accepted','sent','delivered','read','failed','unknown'];
+const waCursor = v => typeof v === 'string' && /^[0-9]{1,15}$/.test(v);
+const waAmount = v => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const waRow = r => {
+  guard(r && waCursor(r.id) && typeof r.phone==='string' && /^9677[0-9]{8}$/.test(r.phone)
+    && string(r.purpose,100) && waStatuses.includes(r.status)
+    && typeof r.createdAt==='string' && Number.isFinite(Date.parse(r.createdAt))
+    && (r.estimatedCostUsd===null || waAmount(r.estimatedCostUsd))
+    && (r.billedCostUsd===null || waAmount(r.billedCostUsd)), 'WA_RESPONSE', 502);
+  return {id:r.id,phone:r.phone,purpose:r.purpose,status:r.status,
+    estimatedCostUsd:r.estimatedCostUsd,billedCostUsd:r.billedCostUsd,createdAt:r.createdAt};
+};
+const waCosts = (v,count) => {
+  guard(v && integer(v.known,0,count) && waAmount(v.total), 'WA_RESPONSE', 502);
+  return {known:v.known,total:v.total};
+};
+async function waReport(action, options) {
+  const key = process.env.ZAD_WA_REPORT_KEY;
+  guard(typeof key==='string' && /^[a-f0-9]{64}$/i.test(key)
+    && key!==process.env.TEST_API_KEY, 'WA_CONFIG', 503);
+  let res, data;
+  try {
+    res = await fetch(WA_REPORT_URL, {
+      method:'POST',
+      redirect:'error',
+      signal:AbortSignal.timeout(10000),
+      headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+      body:JSON.stringify({action,...options})
+    });
+    if(res.ok) data=await res.json();
+  } catch {
+    reject(502,'WA_UNAVAILABLE');
+  }
+  guard(res.ok && data?.success===true, 'WA_UNAVAILABLE', 502);
+  if(action==='list'){
+    guard(Array.isArray(data.rows) && data.rows.length<=100
+      && (data.next===null || waCursor(data.next)), 'WA_RESPONSE', 502);
+    return {success:true,rows:data.rows.map(waRow),next:data.next};
+  }
+  if(action==='period'){
+    guard(Array.isArray(data.rows) && data.rows.length<=500
+      && typeof data.truncated==='boolean', 'WA_RESPONSE', 502);
+    return {rows:data.rows.map(waRow),truncated:data.truncated};
+  }
+  guard(integer(data.count,0,1000) && typeof data.truncated==='boolean'
+    && data.statusCounts && typeof data.statusCounts==='object'
+    && !Array.isArray(data.statusCounts), 'WA_RESPONSE', 502);
+  const counts={};
+  for(const [status,count] of Object.entries(data.statusCounts)){
+    guard(waStatuses.includes(status) && integer(count,0,data.count), 'WA_RESPONSE', 502);
+    counts[status]=count;
+  }
+  guard(Object.values(counts).reduce((n,v)=>n+v,0)===data.count, 'WA_RESPONSE', 502);
+  return {success:true,count:data.count,truncated:data.truncated,statusCounts:counts,
+    estimate:waCosts(data.estimate,data.count),billed:waCosts(data.billed,data.count)};
+}
+
 export default async function handler(req) {
   if (req.method !== 'POST') return reply(405,{success:false,error:'METHOD'});
   const {ZAD_ADMIN_JSON,ZAD_APP_IDS,ZAD_ADMIN_UIDS} = process.env;
@@ -80,6 +140,10 @@ export default async function handler(req) {
     if(b.action==='list'){
       guard(Object.hasOwn(listCollections,b.section));
       guard(b.cursor===undefined || b.cursor===null || id(b.cursor));
+      if(b.section==='whatsapp'){
+        guard(b.cursor==null || waCursor(b.cursor));
+        return reply(200,await waReport('list',{cursor:b.cursor??null}));
+      }
       const col=db.collection(listCollections[b.section]);
       let query=b.section==='products'?col.orderBy(FieldPath.documentId()):
         col.orderBy('createdAt','desc').orderBy(FieldPath.documentId());
@@ -94,20 +158,7 @@ export default async function handler(req) {
     }
     if(b.action==='whatsappToday'){
       const [start,end]=period(1);
-      const q=await db.collection('admin_whatsapp_events').where('createdAt','>=',start)
-        .where('createdAt','<=',end).orderBy('createdAt','desc').limit(1001).get();
-      const rows=q.docs.slice(0,1000).map(d=>d.data());
-      const statusCounts={};
-      for(const r of rows){
-        const k=['accepted','sent','delivered','read','failed'].includes(r.status)?r.status:'unknown';
-        statusCounts[k]=(statusCounts[k]||0)+1;
-      }
-      const cost=key=>{
-        const known=rows.filter(r=>typeof r[key]==='number'&&Number.isFinite(r[key])&&r[key]>=0);
-        return {known:known.length,total:known.reduce((n,r)=>n+r[key],0)};
-      };
-      return reply(200,{success:true,count:rows.length,truncated:q.size>1000,statusCounts,
-        estimate:cost('estimatedCostUsd'),billed:cost('billedCostUsd')});
+      return reply(200,await waReport('today',{fromMs:start.toMillis(),toMs:end.toMillis()}));
     }
     if(b.action==='productPrivate'){
       guard(id(b.id));
@@ -251,6 +302,9 @@ export default async function handler(req) {
         support:'support_tickets',logs:'admin_audit_logs',whatsapp:'admin_whatsapp_events',
         health:'admin_health_events'};
       const sections=await Promise.all(Object.entries(names).map(async ([key,col])=>{
+        if(key==='whatsapp'){
+          return [key,await waReport('period',{fromMs:start.toMillis(),toMs:end.toMillis()})];
+        }
         const q=await db.collection(col).where('createdAt','>=',start).where('createdAt','<=',end)
           .orderBy('createdAt','desc').limit(501).get();
         let rows=q.docs.slice(0,500).map(asRow);
