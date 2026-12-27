@@ -160,6 +160,22 @@ export default async function handler(req) {
       const [start,end]=period(1);
       return reply(200,await waReport('today',{fromMs:start.toMillis(),toMs:end.toMillis()}));
     }
+    // WhatsApp-only summary and detail export, using the existing private D1 API.
+    if(b.action==='whatsappPeriod'){
+      guard(['today','week','month'].includes(b.range));
+      const now=Date.now(), local=new Date(now+3*3600000);
+      const offset=b.range==='week'?6:0;
+      const first=b.range==='month'?1:local.getUTCDate()-offset;
+      const fromMs=Date.UTC(local.getUTCFullYear(),local.getUTCMonth(),first)-3*3600000;
+      const options={fromMs,toMs:now};
+      const [summary,detail]=await Promise.all([
+        waReport('today',options),waReport('period',options)
+      ]);
+      return reply(200,{
+        success:true,from:new Date(fromMs).toISOString(),to:new Date(now).toISOString(),
+        summary,rows:detail.rows,rowsTruncated:detail.truncated
+      });
+    }
     if(b.action==='productPrivate'){
       guard(id(b.id));
       const p=await db.collection('admin_product_costs').doc(b.id).get();
