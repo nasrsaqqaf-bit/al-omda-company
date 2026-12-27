@@ -59,6 +59,52 @@ const waCosts = (v,count) => {
   guard(v && integer(v.known,0,count) && waAmount(v.total), 'WA_RESPONSE', 502);
   return {known:v.known,total:v.total};
 };
+// Only allow normalized Meta analytics; never forward raw Graph responses.
+const metaErrors = new Set(['META_CONFIG','META_API','META_RESPONSE','META_PAGINATION',
+  'META_PHONE_MISMATCH','META_UNAVAILABLE','META_TIMEOUT','META_REDIRECT','META_NON_JSON','META_NETWORK']);
+const metaStages = new Set(['account','phone_numbers','messages','pricing']);
+const metaCount = v => integer(v,0,Number.MAX_SAFE_INTEGER);
+const metaNullableCount = v => v===null || metaCount(v);
+const metaNullableAmount = v => v===null || waAmount(v);
+function metaUnavailable(v) {
+  guard(v?.available===false && metaErrors.has(v.error)
+    && (v.graphCode===null || metaCount(v.graphCode)), 'WA_RESPONSE', 502);
+  return {available:false,error:v.error,graphCode:v.graphCode,
+    stage:metaStages.has(v.stage)?v.stage:null,
+    httpStatus:integer(v.httpStatus,100,599)?v.httpStatus:null};
+}
+function normalizeMeta(data,options) {
+  guard(data.source==='meta' && data.scope==='waba'
+    && metaCount(data.fromMs) && metaCount(data.toMs)
+    && data.fromMs===Math.floor(options.fromMs/1000)*1000
+    && data.toMs>data.fromMs && data.toMs<=options.toMs
+    && options.toMs-data.toMs<=300000
+    && (data.currency===null || (typeof data.currency==='string' && /^[A-Z]{3}$/.test(data.currency))),
+    'WA_RESPONSE', 502);
+  const connection=data.connection?.available===true
+    ? {available:true} : metaUnavailable(data.connection);
+  const m=data.messages, p=data.pricing;
+  let messages, pricing;
+  if(m?.available===true){
+    guard(connection.available && metaCount(m.sent) && metaCount(m.delivered),'WA_RESPONSE',502);
+    messages={available:true,sent:m.sent,delivered:m.delivered};
+  }else{messages=metaUnavailable(m);}
+  if(p?.available===true){
+    guard(connection.available && metaCount(p.volume)
+      && metaNullableAmount(p.approximateCost)
+      && metaNullableCount(p.authenticationVolume)
+      && metaNullableAmount(p.authenticationApproximateCost)
+      && (p.authenticationVolume===null || p.authenticationVolume<=p.volume)
+      && (data.currency!==null || (p.approximateCost===null && p.authenticationApproximateCost===null)),
+      'WA_RESPONSE',502);
+    pricing={available:true,volume:p.volume,approximateCost:p.approximateCost,
+      authenticationVolume:p.authenticationVolume,
+      authenticationApproximateCost:p.authenticationApproximateCost};
+  }else{pricing=metaUnavailable(p);}
+  return {success:true,source:'meta',scope:'waba',currency:data.currency,
+    from:new Date(data.fromMs).toISOString(),to:new Date(data.toMs).toISOString(),
+    connection,messages,pricing};
+}
 async function waReport(action, options) {
   const key = process.env.ZAD_WA_REPORT_KEY;
   guard(typeof key==='string' && /^[a-f0-9]{64}$/i.test(key)
@@ -68,7 +114,7 @@ async function waReport(action, options) {
     res = await fetch(WA_REPORT_URL, {
       method:'POST',
       redirect:'error',
-      signal:AbortSignal.timeout(10000),
+      signal:AbortSignal.timeout(action==='meta'?23000:10000),
       headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
       body:JSON.stringify({action,...options})
     });
@@ -77,6 +123,7 @@ async function waReport(action, options) {
     reject(502,'WA_UNAVAILABLE');
   }
   guard(res.ok && data?.success===true, 'WA_UNAVAILABLE', 502);
+  if(action==='meta') return normalizeMeta(data,options);
   if(action==='list'){
     guard(Array.isArray(data.rows) && data.rows.length<=100
       && (data.next===null || waCursor(data.next)), 'WA_RESPONSE', 502);
@@ -175,6 +222,14 @@ export default async function handler(req) {
         success:true,from:new Date(fromMs).toISOString(),to:new Date(now).toISOString(),
         summary,rows:detail.rows,rowsTruncated:detail.truncated
       });
+    }
+    // Keep Meta analytics independent so the D1 report still works if Meta is down.
+    if(b.action==='whatsappMetaPeriod'){
+      guard(['today','week','month'].includes(b.range));
+      const now=Date.now(), local=new Date(now+3*3600000);
+      const first=b.range==='month'?1:local.getUTCDate()-(b.range==='week'?6:0);
+      const fromMs=Date.UTC(local.getUTCFullYear(),local.getUTCMonth(),first)-3*3600000;
+      return reply(200,await waReport('meta',{fromMs,toMs:now}));
     }
     if(b.action==='productPrivate'){
       guard(id(b.id));
